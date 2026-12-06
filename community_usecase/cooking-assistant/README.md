@@ -1,6 +1,6 @@
 # Personal Dietician
 
-This code example searches for recipes on the internet based on the ingredients you have, refines the content based on a dieterary restriction and generates shopping lists.
+This code example searches for recipes on the internet based on the ingredients you have, refines the content based on a dietary restriction and generates shopping lists.
 
 ## How to use
 
