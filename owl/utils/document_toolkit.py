@@ -24,18 +24,163 @@ import requests
 import mimetypes
 import json
 from typing import List, Optional, Tuple, Literal
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
+import ipaddress
 import os
+import re
+import socket
 import subprocess
 import xmltodict
 import nest_asyncio
 import traceback
 import asyncio
-from crawl4ai import AsyncWebCrawler
+from crawl4ai import AsyncWebCrawler, BrowserConfig
 
 nest_asyncio.apply()
 
 logger = get_logger(__name__)
+
+MAX_REDIRECTS = 10
+# IPv6 ranges that carry an IPv4 address in the last 32 bits: IPv4-compatible, IPv4-mapped and NAT64
+IPV4_IN_IPV6 = [
+    ipaddress.ip_network(network)
+    for network in ("::/96", "::ffff:0:0/96", "64:ff9b::/96")
+]
+
+
+def _public_addresses(url: str) -> List[str]:
+    r"""Resolve the host of an http(s) URL. Raises `InvalidURL` unless all its addresses are public."""
+    parsed_url = urlparse(url)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+        raise requests.exceptions.InvalidURL(f"Not an http(s) URL: {url}")
+
+    try:
+        infos = socket.getaddrinfo(parsed_url.hostname, None, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as e:
+        raise requests.exceptions.InvalidURL(f"Cannot resolve the host of {url}: {e}")
+
+    addresses = [info[4][0].split("%")[0] for info in infos]
+    for address in map(ipaddress.ip_address, addresses):
+        if any(address in network for network in IPV4_IN_IPV6):
+            address = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+        if (
+            not address.is_global
+            or address.is_multicast
+            or getattr(address, "is_site_local", False)
+        ):
+            raise requests.exceptions.InvalidURL(
+                f"URL {url} points to the non-public address {address}"
+            )
+    return addresses
+
+
+def _check_public_url(url: str) -> str:
+    r"""Return the normalized URL, or raise `InvalidURL` if it does not point to a public address."""
+    # Normalize first, so that the host checked here is the host requests connects to
+    url = requests.Request("GET", url).prepare().url
+    _public_addresses(url)
+    return url
+
+
+class _PublicOnlyProxy:
+    r"""A local HTTP proxy for the browser that only connects to public addresses.
+
+    Hooks in the browser miss some connections, such as redirects, prefetches and workers.
+    """
+
+    async def __aenter__(self) -> "_PublicOnlyProxy":
+        self._tasks = set()
+        self._server = await asyncio.start_server(
+            self._handle, "127.0.0.1", 0, limit=2**20
+        )
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        self._server.close()
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    @property
+    def browser_args(self) -> List[str]:
+        return [
+            f"--proxy-server=http://127.0.0.1:{self.port}",
+            "--proxy-bypass-list=<-loopback>",  # use the proxy for localhost too
+        ]
+
+    async def _handle(self, reader, writer) -> None:
+        upstream = None
+        task = asyncio.current_task()
+        self._tasks.add(task)
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            request_line, *headers = head[:-4].decode("latin-1").split("\r\n")
+            method, target, version = request_line.split(" ")
+            is_tunnel = method == "CONNECT"
+            url = urlparse(f"https://{target}" if is_tunnel else target)
+            try:
+                addresses = await asyncio.to_thread(_public_addresses, url.geturl())
+            except requests.exceptions.RequestException as e:
+                logger.warning(f"Blocked a request of the webpage: {e}")
+                writer.write(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\n"
+                    b"Connection: close\r\n\r\nBlocked: not a public address."
+                )
+                await writer.drain()
+                return
+
+            port = url.port or (443 if url.scheme == "https" else 80)
+            upstream_reader, upstream = await self._connect(addresses, port)
+            if is_tunnel:
+                writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            else:
+                # One request per connection, because the next one may be for another host
+                path = re.sub(r"^[^:/]+://[^/?#]*", "", target)
+                path = path if path.startswith("/") else f"/{path}"
+                headers = [
+                    header
+                    for header in headers
+                    if not header.lower().startswith(("connection:", "proxy-"))
+                ]
+                lines = [f"{method} {path} {version}", *headers, "Connection: close"]
+                upstream.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+
+            copies = [
+                asyncio.ensure_future(self._copy(reader, upstream)),
+                asyncio.ensure_future(self._copy(upstream_reader, writer)),
+            ]
+            _, pending = await asyncio.wait(copies, return_when=asyncio.FIRST_COMPLETED)
+            for copy in pending:
+                copy.cancel()
+        except (OSError, EOFError, ValueError, asyncio.LimitOverrunError) as e:
+            logger.debug(f"Proxy connection failed: {e}")
+        finally:
+            self._tasks.discard(task)
+            writer.close()
+            if upstream is not None:
+                upstream.close()
+
+    @staticmethod
+    async def _connect(addresses: List[str], port: int):
+        r"""Connect to one of the checked addresses, so that the name is not resolved again."""
+        for address in addresses:
+            try:
+                return await asyncio.wait_for(
+                    asyncio.open_connection(address, port), timeout=10
+                )
+            except (OSError, asyncio.TimeoutError) as e:
+                logger.debug(f"Cannot connect to {address}: {e}")
+        raise OSError(f"Cannot connect to any of {addresses}")
+
+    @staticmethod
+    async def _copy(reader, writer) -> None:
+        try:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+        except OSError:
+            pass  # the other side closed the connection
 
 
 class DocumentProcessingToolkit(BaseToolkit):
@@ -73,7 +218,21 @@ class DocumentProcessingToolkit(BaseToolkit):
             f"Calling extract_document_content function with document_path=`{document_path}`"
         )
 
+        is_url = self._is_url(document_path)
+        if is_url:
+            # The URL is chosen by the model, so it must not reach internal services
+            try:
+                _check_public_url(document_path)
+            except requests.exceptions.RequestException as e:
+                logger.warning(f"Refusing to fetch the URL: {e}")
+                return False, f"Refusing to fetch the URL: {e}"
+
         if any(document_path.endswith(ext) for ext in [".jpg", ".jpeg", ".png"]):
+            if is_url:
+                downloaded = self._download_file(document_path)
+                if downloaded is None:
+                    return False, f"Failed to download the image: {document_path}."
+                document_path = downloaded[0]
             res = self.image_tool.ask_question_about_image(
                 document_path, "Please make a detailed caption about the image."
             )
@@ -124,7 +283,7 @@ class DocumentProcessingToolkit(BaseToolkit):
                 return True, extracted_text
             except Exception:
                 try:
-                    elements = self.uio.parse_file_or_url(document_path)
+                    elements = self._parse_file_or_url(document_path)
                     if elements is None:
                         logger.error(f"Failed to parse the document: {document_path}.")
                         return False, f"Failed to parse the document: {document_path}."
@@ -137,7 +296,7 @@ class DocumentProcessingToolkit(BaseToolkit):
 
         else:
             try:
-                elements = self.uio.parse_file_or_url(document_path)
+                elements = self._parse_file_or_url(document_path)
                 if elements is None:
                     logger.error(f"Failed to parse the document: {document_path}.")
                     return False, f"Failed to parse the document: {document_path}."
@@ -150,20 +309,52 @@ class DocumentProcessingToolkit(BaseToolkit):
                 logger.error(traceback.format_exc())
                 return False, f"Error occurred while processing document: {e}"
 
+    def _is_url(self, path: str) -> bool:
+        r"""Judge whether the given path is a URL rather than a local path."""
+        try:
+            parsed_url = urlparse(path)
+        except ValueError:
+            return True  # malformed URL, refused by _check_public_url
+        return all([parsed_url.scheme, parsed_url.netloc])
+
+    def _request(self, method: str, url: str, **kwargs) -> requests.Response:
+        r"""Send a request, checking the URL and every redirect target before connecting to it."""
+        session = requests.Session()  # keeps cookies set by a redirect
+        for _ in range(MAX_REDIRECTS + 1):
+            url = _check_public_url(url)
+            response = session.request(
+                method, url, allow_redirects=False, timeout=10, **kwargs
+            )
+            if not response.is_redirect:
+                return response
+            response.close()
+            url = urljoin(url, response.headers["Location"])
+        raise requests.exceptions.TooManyRedirects(
+            f"Exceeded {MAX_REDIRECTS} redirects."
+        )
+
+    def _parse_file_or_url(self, document_path: str):
+        r"""Parse a document with unstructured. URLs are downloaded here, because unstructured follows redirects unchecked."""
+        if not self._is_url(document_path):
+            return self.uio.parse_file_or_url(document_path)
+        downloaded = self._download_file(document_path)
+        if downloaded is None:
+            return None
+        file_path, content_type = downloaded
+        return self.uio.parse_file_or_url(file_path, content_type=content_type)
+
     def _is_webpage(self, url: str) -> bool:
         r"""Judge whether the given URL is a webpage."""
         try:
-            parsed_url = urlparse(url)
-            is_url = all([parsed_url.scheme, parsed_url.netloc])
-            if not is_url:
+            if not self._is_url(url):
                 return False
 
-            path = parsed_url.path
+            path = urlparse(url).path
             file_type, _ = mimetypes.guess_type(path)
             if file_type is not None and "text/html" in file_type:
                 return True
 
-            response = requests.head(url, allow_redirects=True, timeout=10)
+            response = self._request("HEAD", url)
             content_type = response.headers.get("Content-Type", "").lower()
 
             if "text/html" in content_type:
@@ -254,8 +445,14 @@ class DocumentProcessingToolkit(BaseToolkit):
 
     async def _async_extract_webpage_content_with_crawl4ai(self, url: str) -> str:
         r"""Async helper method to extract webpage content using crawl4ai."""
+
         try:
-            async with AsyncWebCrawler(verbose=False) as crawler:
+            async with (
+                _PublicOnlyProxy() as proxy,
+                AsyncWebCrawler(
+                    config=BrowserConfig(verbose=False, extra_args=proxy.browser_args)
+                ) as crawler,
+            ):
                 result = await crawler.arun(url=url)
                 if result.markdown:
                     return result.markdown
@@ -268,23 +465,26 @@ class DocumentProcessingToolkit(BaseToolkit):
             )
             return "Error while extracting the content of the webpage."
 
-    def _download_file(self, url: str):
-        r"""Download a file from a URL and save it to the cache directory."""
+    def _download_file(self, url: str) -> Optional[Tuple[str, Optional[str]]]:
+        r"""Download a file from a URL and save it to the cache directory. Returns the file path and content type."""
         try:
-            response = requests.get(url, stream=True)
+            response = self._request("GET", url, stream=True)
             response.raise_for_status()
-            file_name = url.split("/")[-1]
+            file_name = os.path.basename(urlparse(url).path) or "download"
 
+            os.makedirs(self.cache_dir, exist_ok=True)
             file_path = os.path.join(self.cache_dir, file_name)
 
             with open(file_path, "wb") as file:
                 for chunk in response.iter_content(chunk_size=8192):
                     file.write(chunk)
 
-            return file_path
+            content_type = response.headers.get("Content-Type", "").split(";")[0]
+            return file_path, content_type or None
 
         except requests.exceptions.RequestException as e:
-            print(f"Error downloading the file: {e}")
+            logger.warning(f"Error downloading the file: {e}")
+            return None
 
     def _get_formatted_time(self) -> str:
         import time

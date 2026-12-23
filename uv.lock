@@ -2110,7 +2110,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "camel-ai", extras = ["owl"], specifier = "==0.2.84" },
-    { name = "crawl4ai", specifier = ">=0.3.0" },
+    { name = "crawl4ai", specifier = ">=0.4.24" },
     { name = "docx2markdown", specifier = ">=0.1.1" },
     { name = "firecrawl", specifier = ">=2.5.3" },
     { name = "gradio", specifier = ">=3.50.2" },
