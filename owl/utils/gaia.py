@@ -300,7 +300,7 @@ class GAIABenchmark(BaseBenchmark):
             elif file_path.suffix in [".jpg", ".jpeg", ".png"]:
                 task["Question"] += f" Here are the necessary image files: {file_path}"
 
-            elif file_path.suffix in [".xlsx", "xls", ".csv"]:
+            elif file_path.suffix in [".xlsx", ".xls", ".csv"]:
                 task["Question"] += (
                     f" Here are the necessary table files: {file_path}, for processing excel file, you can write python code and leverage excel toolkit to process the file step-by-step and get the information."
                 )
