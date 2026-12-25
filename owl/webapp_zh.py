@@ -13,6 +13,22 @@
 # ========= Copyright 2023-2024 @ CAMEL-AI.org. All Rights Reserved. =========
 # Import from the correct module path
 from utils import run_society
+try:
+    from env_security import (
+        is_allowed_env_var,
+        is_masked_env_value,
+        mask_env_value,
+        validate_env_var_name,
+        validate_env_var_value,
+    )
+except ImportError:
+    from owl.env_security import (
+        is_allowed_env_var,
+        is_masked_env_value,
+        mask_env_value,
+        validate_env_var_name,
+        validate_env_var_value,
+    )
 import os
 import gradio as gr
 import time
@@ -493,16 +509,26 @@ def save_env_vars(env_vars):
     try:
         dotenv_path = init_env_file()
 
-        # 保存每个环境变量
+        # 保存每个允许的环境变量
         for key, value_data in env_vars.items():
             if key and key.strip():  # 确保键不为空
+                ok_key, normalized_key = validate_env_var_name(key)
+                if not ok_key:
+                    return False, normalized_key
+
                 # 处理值可能是元组的情况
                 if isinstance(value_data, tuple):
                     value = value_data[0]
                 else:
                     value = value_data
 
-                set_key(dotenv_path, key.strip(), value.strip())
+                ok_val, clean_val = validate_env_var_value(value)
+                if not ok_val:
+                    return False, clean_val
+                if is_masked_env_value(clean_val):
+                    continue
+
+                set_key(dotenv_path, normalized_key, clean_val)
 
         # 重新加载环境变量以确保生效
         load_dotenv(dotenv_path, override=True)
@@ -521,24 +547,29 @@ def add_env_var(key, value, from_frontend=True):
         from_frontend: 是否来自前端配置，默认为True
     """
     try:
-        if not key or not key.strip():
-            return False, "变量名不能为空"
+        ok_key, normalized_key = validate_env_var_name(key)
+        if not ok_key:
+            return False, normalized_key
 
-        key = key.strip()
-        value = value.strip()
+        ok_val, clean_val = validate_env_var_value(value)
+        if not ok_val:
+            return False, clean_val
+
+        if is_masked_env_value(clean_val):
+            return True, f"环境变量 {normalized_key} 未更改"
 
         # 如果来自前端，则添加到前端环境变量字典
         if from_frontend:
-            WEB_FRONTEND_ENV_VARS[key] = value
+            WEB_FRONTEND_ENV_VARS[normalized_key] = clean_val
             # 直接更新系统环境变量
-            os.environ[key] = value
+            os.environ[normalized_key] = clean_val
 
         # 同时更新.env文件
         dotenv_path = init_env_file()
-        set_key(dotenv_path, key, value)
+        set_key(dotenv_path, normalized_key, clean_val)
         load_dotenv(dotenv_path, override=True)
 
-        return True, f"环境变量 {key} 已成功添加/更新！"
+        return True, f"环境变量 {normalized_key} 已成功添加/更新！"
     except Exception as e:
         return False, f"添加环境变量时出错: {str(e)}"
 
@@ -546,24 +577,23 @@ def add_env_var(key, value, from_frontend=True):
 def delete_env_var(key):
     """删除环境变量"""
     try:
-        if not key or not key.strip():
-            return False, "变量名不能为空"
-
-        key = key.strip()
+        ok_key, normalized_key = validate_env_var_name(key)
+        if not ok_key:
+            return False, normalized_key
 
         # 从.env文件中删除
         dotenv_path = init_env_file()
-        unset_key(dotenv_path, key)
+        unset_key(dotenv_path, normalized_key)
 
         # 从前端环境变量字典中删除
-        if key in WEB_FRONTEND_ENV_VARS:
-            del WEB_FRONTEND_ENV_VARS[key]
+        if normalized_key in WEB_FRONTEND_ENV_VARS:
+            del WEB_FRONTEND_ENV_VARS[normalized_key]
 
         # 从当前进程环境中也删除
-        if key in os.environ:
-            del os.environ[key]
+        if normalized_key in os.environ:
+            del os.environ[normalized_key]
 
-        return True, f"环境变量 {key} 已成功删除！"
+        return True, f"环境变量 {normalized_key} 已成功删除！"
     except Exception as e:
         return False, f"删除环境变量时出错: {str(e)}"
 
@@ -632,12 +662,16 @@ def get_api_guide(key: str) -> str:
 
 
 def update_env_table():
-    """更新环境变量表格显示，只显示API相关的环境变量"""
+    """更新环境变量表格显示，只显示白名单内API相关的环境变量并脱敏"""
     env_vars = load_env_vars()
-    # 过滤出API相关的环境变量
-    api_env_vars = {k: v for k, v in env_vars.items() if is_api_related(k)}
+    # 过滤出允许的API相关环境变量
+    api_env_vars = {
+        k: v
+        for k, v in env_vars.items()
+        if is_api_related(k) and is_allowed_env_var(k)
+    }
     # 转换为列表格式，以符合Gradio Dataframe的要求
-    # 格式: [变量名, 变量值, 获取指南链接]
+    # 格式: [变量名, 脱敏后的变量值, 获取指南链接]
     result = []
     for k, v in api_env_vars.items():
         guide = get_api_guide(k)
@@ -647,7 +681,7 @@ def update_env_table():
             if guide
             else ""
         )
-        result.append([k, v[0], guide_link])
+        result.append([k, mask_env_value(v[0]), guide_link])
     return result
 
 
@@ -666,6 +700,26 @@ def save_env_table_changes(data):
         # 获取当前所有环境变量
         current_env_vars = load_env_vars()
         processed_keys = set()  # 记录已处理的键，用于检测删除的变量
+        rejected_keys = []
+
+        def _process_row(raw_key, raw_value):
+            if not raw_key or not str(raw_key).strip():
+                return
+            key_str = str(raw_key).strip()
+            val_str = "" if raw_value is None else str(raw_value)
+            ok_key, _ = validate_env_var_name(key_str)
+            if not ok_key:
+                rejected_keys.append(key_str)
+                return
+            if is_masked_env_value(val_str):
+                processed_keys.add(key_str)
+                return
+            logging.info(f"处理环境变量: {key_str}")
+            ok, _ = add_env_var(key_str, val_str)
+            if ok:
+                processed_keys.add(key_str)
+            else:
+                rejected_keys.append(key_str)
 
         # 处理pandas DataFrame对象
         import pandas as pd
@@ -680,14 +734,9 @@ def save_env_table_changes(data):
                 # 使用列名访问数据
                 if len(columns) >= 3:
                     # 获取变量名和值 (第0列是变量名，第1列是值)
-                    key = row[0] if isinstance(row, pd.Series) else row.iloc[0]
-                    value = row[1] if isinstance(row, pd.Series) else row.iloc[1]
-
-                    # 检查是否为空行或已删除的变量
-                    if key and str(key).strip():  # 如果键名不为空，则添加或更新
-                        logging.info(f"处理环境变量: {key} = {value}")
-                        add_env_var(key, str(value))
-                        processed_keys.add(key)
+                    key = row.iloc[0] if isinstance(row, pd.Series) else row[0]
+                    value = row.iloc[1] if isinstance(row, pd.Series) else row[1]
+                    _process_row(key, value)
         # 处理其他格式
         elif isinstance(data, dict):
             logging.info(f"字典格式数据的键: {list(data.keys())}")
@@ -708,24 +757,22 @@ def save_env_table_changes(data):
             if isinstance(rows, list):
                 for row in rows:
                     if isinstance(row, list) and len(row) >= 2:
-                        key, value = row[0], row[1]
-                        if key and str(key).strip():
-                            add_env_var(key, str(value))
-                            processed_keys.add(key)
+                        _process_row(row[0], row[1])
         elif isinstance(data, list):
             # 列表格式
             for row in data:
                 if isinstance(row, list) and len(row) >= 2:
-                    key, value = row[0], row[1]
-                    if key and str(key).strip():
-                        add_env_var(key, str(value))
-                        processed_keys.add(key)
+                    _process_row(row[0], row[1])
         else:
             logging.error(f"未知的数据格式: {type(data)}")
             return f"❌ 保存失败: 未知的数据格式 {type(data)}"
 
-        # 处理删除的变量 - 检查当前环境变量中是否有未在表格中出现的变量
-        api_related_keys = {k for k in current_env_vars.keys() if is_api_related(k)}
+        # 处理删除的变量 - 仅删除不再表格中的允许API环境变量
+        api_related_keys = {
+            k
+            for k in current_env_vars.keys()
+            if is_api_related(k) and is_allowed_env_var(k)
+        }
         keys_to_delete = api_related_keys - processed_keys
 
         # 删除不再表格中的变量
@@ -733,6 +780,8 @@ def save_env_table_changes(data):
             logging.info(f"删除环境变量: {key}")
             delete_env_var(key)
 
+        if rejected_keys:
+            return f"❌ 已拒绝不允许的环境变量: {', '.join(rejected_keys)}"
         return "✅ 环境变量已成功保存"
     except Exception as e:
         import traceback

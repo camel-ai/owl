@@ -13,6 +13,22 @@
 # ========= Copyright 2023-2024 @ CAMEL-AI.org. All Rights Reserved. =========
 # Import from the correct module path
 from utils import run_society
+try:
+    from env_security import (
+        is_allowed_env_var,
+        is_masked_env_value,
+        mask_env_value,
+        validate_env_var_name,
+        validate_env_var_value,
+    )
+except ImportError:
+    from owl.env_security import (
+        is_allowed_env_var,
+        is_masked_env_value,
+        mask_env_value,
+        validate_env_var_name,
+        validate_env_var_value,
+    )
 import os
 import gradio as gr
 import time
@@ -510,16 +526,26 @@ def save_env_vars(env_vars):
     try:
         dotenv_path = init_env_file()
 
-        # Save each environment variable
+        # Save each allowlisted environment variable
         for key, value_data in env_vars.items():
             if key and key.strip():  # Ensure key is not empty
+                ok_key, normalized_key = validate_env_var_name(key)
+                if not ok_key:
+                    return False, normalized_key
+
                 # Handle case where value might be a tuple
                 if isinstance(value_data, tuple):
                     value = value_data[0]
                 else:
                     value = value_data
 
-                set_key(dotenv_path, key.strip(), value.strip())
+                ok_val, clean_val = validate_env_var_value(value)
+                if not ok_val:
+                    return False, clean_val
+                if is_masked_env_value(clean_val):
+                    continue
+
+                set_key(dotenv_path, normalized_key, clean_val)
 
         # Reload environment variables to ensure they take effect
         load_dotenv(dotenv_path, override=True)
@@ -538,24 +564,33 @@ def add_env_var(key, value, from_frontend=True):
         from_frontend: Whether it's from frontend configuration, default is True
     """
     try:
-        if not key or not key.strip():
-            return False, "Variable name cannot be empty"
+        ok_key, normalized_key = validate_env_var_name(key)
+        if not ok_key:
+            return False, normalized_key
 
-        key = key.strip()
-        value = value.strip()
+        ok_val, clean_val = validate_env_var_value(value)
+        if not ok_val:
+            return False, clean_val
+
+        # Preserve existing value when the table submits back an unchanged masked placeholder
+        if is_masked_env_value(clean_val):
+            return True, f"Environment variable {normalized_key} unchanged"
 
         # If from frontend, add to frontend environment variable dictionary
         if from_frontend:
-            WEB_FRONTEND_ENV_VARS[key] = value
+            WEB_FRONTEND_ENV_VARS[normalized_key] = clean_val
             # Directly update system environment variables
-            os.environ[key] = value
+            os.environ[normalized_key] = clean_val
 
         # Also update .env file
         dotenv_path = init_env_file()
-        set_key(dotenv_path, key, value)
+        set_key(dotenv_path, normalized_key, clean_val)
         load_dotenv(dotenv_path, override=True)
 
-        return True, f"Environment variable {key} has been successfully added/updated!"
+        return (
+            True,
+            f"Environment variable {normalized_key} has been successfully added/updated!",
+        )
     except Exception as e:
         return False, f"Error adding environment variable: {str(e)}"
 
@@ -563,24 +598,23 @@ def add_env_var(key, value, from_frontend=True):
 def delete_env_var(key):
     """Delete environment variable"""
     try:
-        if not key or not key.strip():
-            return False, "Variable name cannot be empty"
-
-        key = key.strip()
+        ok_key, normalized_key = validate_env_var_name(key)
+        if not ok_key:
+            return False, normalized_key
 
         # Delete from .env file
         dotenv_path = init_env_file()
-        unset_key(dotenv_path, key)
+        unset_key(dotenv_path, normalized_key)
 
         # Delete from frontend environment variable dictionary
-        if key in WEB_FRONTEND_ENV_VARS:
-            del WEB_FRONTEND_ENV_VARS[key]
+        if normalized_key in WEB_FRONTEND_ENV_VARS:
+            del WEB_FRONTEND_ENV_VARS[normalized_key]
 
         # Also delete from current process environment
-        if key in os.environ:
-            del os.environ[key]
+        if normalized_key in os.environ:
+            del os.environ[normalized_key]
 
-        return True, f"Environment variable {key} has been successfully deleted!"
+        return True, f"Environment variable {normalized_key} has been successfully deleted!"
     except Exception as e:
         return False, f"Error deleting environment variable: {str(e)}"
 
@@ -649,12 +683,16 @@ def get_api_guide(key: str) -> str:
 
 
 def update_env_table():
-    """Update environment variable table display, only showing API-related environment variables"""
+    """Update environment variable table display, only showing allowlisted API environment variables with masked values"""
     env_vars = load_env_vars()
-    # Filter out API-related environment variables
-    api_env_vars = {k: v for k, v in env_vars.items() if is_api_related(k)}
+    # Filter to allowlisted API-related environment variables only
+    api_env_vars = {
+        k: v
+        for k, v in env_vars.items()
+        if is_api_related(k) and is_allowed_env_var(k)
+    }
     # Convert to list format to meet Gradio Dataframe requirements
-    # Format: [Variable name, Variable value, Guide link]
+    # Format: [Variable name, Masked variable value, Guide link]
     result = []
     for k, v in api_env_vars.items():
         guide = get_api_guide(k)
@@ -664,7 +702,7 @@ def update_env_table():
             if guide
             else ""
         )
-        result.append([k, v[0], guide_link])
+        result.append([k, mask_env_value(v[0]), guide_link])
     return result
 
 
@@ -685,6 +723,26 @@ def save_env_table_changes(data):
         # Get all current environment variables
         current_env_vars = load_env_vars()
         processed_keys = set()  # Record processed keys to detect deleted variables
+        rejected_keys = []
+
+        def _process_row(raw_key, raw_value):
+            if not raw_key or not str(raw_key).strip():
+                return
+            key_str = str(raw_key).strip()
+            val_str = "" if raw_value is None else str(raw_value)
+            ok_key, _ = validate_env_var_name(key_str)
+            if not ok_key:
+                rejected_keys.append(key_str)
+                return
+            if is_masked_env_value(val_str):
+                processed_keys.add(key_str)
+                return
+            logging.info(f"Processing environment variable: {key_str}")
+            ok, _ = add_env_var(key_str, val_str)
+            if ok:
+                processed_keys.add(key_str)
+            else:
+                rejected_keys.append(key_str)
 
         # Process pandas DataFrame object
         import pandas as pd
@@ -699,18 +757,9 @@ def save_env_table_changes(data):
                 # Use column names to access data
                 if len(columns) >= 3:
                     # Get variable name and value (column 0 is name, column 1 is value)
-                    key = row[0] if isinstance(row, pd.Series) else row.iloc[0]
-                    value = row[1] if isinstance(row, pd.Series) else row.iloc[1]
-
-                    # Check if it's an empty row or deleted variable
-                    if (
-                        key and str(key).strip()
-                    ):  # If key name is not empty, add or update
-                        logging.info(
-                            f"Processing environment variable: {key} = {value}"
-                        )
-                        add_env_var(key, str(value))
-                        processed_keys.add(key)
+                    key = row.iloc[0] if isinstance(row, pd.Series) else row[0]
+                    value = row.iloc[1] if isinstance(row, pd.Series) else row[1]
+                    _process_row(key, value)
         # Process other formats
         elif isinstance(data, dict):
             logging.info(f"Dictionary format data keys: {list(data.keys())}")
@@ -731,24 +780,21 @@ def save_env_table_changes(data):
             if isinstance(rows, list):
                 for row in rows:
                     if isinstance(row, list) and len(row) >= 2:
-                        key, value = row[0], row[1]
-                        if key and str(key).strip():
-                            add_env_var(key, str(value))
-                            processed_keys.add(key)
+                        _process_row(row[0], row[1])
         elif isinstance(data, list):
-            # 列表格式
             for row in data:
                 if isinstance(row, list) and len(row) >= 2:
-                    key, value = row[0], row[1]
-                    if key and str(key).strip():
-                        add_env_var(key, str(value))
-                        processed_keys.add(key)
+                    _process_row(row[0], row[1])
         else:
             logging.error(f"Unknown data format: {type(data)}")
             return f"❌ Save failed: Unknown data format {type(data)}"
 
-        # Process deleted variables - check if there are variables in current environment not appearing in the table
-        api_related_keys = {k for k in current_env_vars.keys() if is_api_related(k)}
+        # Process deleted variables - only delete allowlisted API variables no longer in the table
+        api_related_keys = {
+            k
+            for k in current_env_vars.keys()
+            if is_api_related(k) and is_allowed_env_var(k)
+        }
         keys_to_delete = api_related_keys - processed_keys
 
         # Delete variables no longer in the table
@@ -756,6 +802,11 @@ def save_env_table_changes(data):
             logging.info(f"Deleting environment variable: {key}")
             delete_env_var(key)
 
+        if rejected_keys:
+            return (
+                f"❌ Rejected disallowed environment variable(s): "
+                f"{', '.join(rejected_keys)}"
+            )
         return "✅ Environment variables have been successfully saved"
     except Exception as e:
         import traceback
